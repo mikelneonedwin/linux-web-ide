@@ -10,6 +10,9 @@ import { DEFAULT_FILES, runnerFor, type WorkspaceFile } from "@/lib/sandbox/work
 
 const STORAGE_KEY = "linux-web-ide:files";
 
+/** Packages the IDE needs in the guest: Node (JS/TS) and Python. */
+const REQUIRED_TOOLS = ["nodejs", "python3"];
+
 type ToolsState = "unknown" | "missing" | "installing" | "installed";
 
 const STATUS: Record<SandboxState, { label: string; className: string }> = {
@@ -85,17 +88,6 @@ export function Ide() {
 		})();
 	}, [sandbox]);
 
-	useEffect(() => {
-		if (!sandbox) return;
-		let cancelled = false;
-		void sandbox.hasPackages(["nodejs", "python3"]).then((has) => {
-			if (!cancelled) setTools(has ? "installed" : "missing");
-		});
-		return () => {
-			cancelled = true;
-		};
-	}, [sandbox]);
-
 	const updateContent = useCallback(
 		(content: string) => {
 			setFiles((prev) =>
@@ -107,6 +99,11 @@ export function Ide() {
 
 	const runActive = useCallback(async () => {
 		if (!sandbox) return;
+		if (tools === "installing") {
+			sandbox.print(
+				"\r\n[ide] the VM is still installing tools; this command runs when it is done\r\n",
+			);
+		}
 		const path = `${WORKSPACE_DIR}/${active.name}`;
 		try {
 			await sandbox.writeFile(path, active.content);
@@ -115,7 +112,7 @@ export function Ide() {
 			return;
 		}
 		await sandbox.run(`cd ${WORKSPACE_DIR} && ${runnerFor(path)}`);
-	}, [sandbox, active]);
+	}, [sandbox, active, tools]);
 
 	const saveActive = useCallback(async () => {
 		if (!sandbox) return;
@@ -137,11 +134,32 @@ export function Ide() {
 	const installTools = useCallback(async () => {
 		if (!sandbox) return;
 		setTools("installing");
+		sandbox.print("\r\n[ide] installing Node, Python and git in the VM (first boot only)...\r\n");
 		// `hash -r` drops the shell's cached path to unkernel's node download shim.
 		await sandbox.run("sudo apk add --no-cache nodejs npm python3 git; hash -r");
-		const ok = await sandbox.waitForPackages(["nodejs", "python3"]);
+		const ok = await sandbox.waitForPackages(REQUIRED_TOOLS);
+		if (ok) sandbox.print("[ide] Node and Python are ready\r\n");
 		setTools(ok ? "installed" : "missing");
 	}, [sandbox]);
+
+	// First boot: bring the tools in by itself, once the VM is ready.
+	const attemptedInstall = useRef(false);
+	useEffect(() => {
+		if (!sandbox) return;
+		let cancelled = false;
+		void (async () => {
+			if (await sandbox.hasPackages(REQUIRED_TOOLS)) {
+				if (!cancelled) setTools("installed");
+				return;
+			}
+			if (cancelled || attemptedInstall.current) return;
+			attemptedInstall.current = true;
+			await installTools();
+		})();
+		return () => {
+			cancelled = true;
+		};
+	}, [sandbox, installTools]);
 
 	const createFile = useCallback(() => {
 		const name = window.prompt("File name (for example app.js, script.py)");
@@ -181,11 +199,7 @@ export function Ide() {
 						disabled={!sandbox || tools === "installing" || tools === "installed"}
 						className="rounded-md border border-white/10 px-2.5 py-1 text-xs text-zinc-300 hover:bg-white/10 disabled:cursor-not-allowed disabled:opacity-40"
 					>
-						{tools === "installing"
-							? "Installing..."
-							: tools === "installed"
-								? "Tools installed"
-								: "Install tools"}
+						{tools === "installing" ? "Preparing..." : tools === "installed" ? "Tools ready" : "Install tools"}
 					</button>
 					<button
 						type="button"
@@ -225,13 +239,13 @@ export function Ide() {
 				<div className="flex min-w-0 flex-1 flex-col">
 					{tools === "missing" && (
 						<div className="flex items-center gap-2 border-b border-amber-400/20 bg-amber-400/10 px-3 py-1.5 text-xs text-amber-200">
-							Node and Python are not installed in this VM yet.
+							Node and Python could not be installed in this VM.
 							<button
 								type="button"
 								onClick={() => void installTools()}
 								className="rounded border border-amber-300/30 px-2 py-0.5 hover:bg-amber-300/10"
 							>
-								Install them
+								Try again
 							</button>
 							<span className="text-amber-200/60">
 								or run <code>apk add nodejs python3</code> in the terminal

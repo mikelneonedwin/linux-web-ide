@@ -50,6 +50,41 @@ export function TerminalPane({ sandbox }: { sandbox: Sandbox }) {
 		term.loadAddon(fit);
 		term.open(host);
 
+		// Copy/paste shortcuts belong to the page, not the browser or the shell:
+		// Ctrl+Shift+C / Ctrl+Insert copy the selection, Ctrl+Shift+V / Shift+Insert paste.
+		term.attachCustomKeyEventHandler((event) => {
+			if (event.type !== "keydown") return true;
+			const key = event.key.toLowerCase();
+
+			const isCopy =
+				(event.ctrlKey && event.shiftKey && key === "c") ||
+				(event.ctrlKey && key === "insert") ||
+				(event.metaKey && key === "c" && term.hasSelection());
+			if (isCopy) {
+				event.preventDefault();
+				const selection = term.getSelection();
+				if (selection) {
+					void navigator.clipboard.writeText(selection).catch(() => undefined);
+				}
+				return false;
+			}
+
+			const isPaste =
+				(event.ctrlKey && event.shiftKey && key === "v") ||
+				(event.shiftKey && key === "insert") ||
+				(event.metaKey && key === "v");
+			if (isPaste) {
+				event.preventDefault();
+				void navigator.clipboard
+					.readText()
+					.then((text) => sandbox.write(text))
+					.catch(() => undefined);
+				return false;
+			}
+
+			return true;
+		});
+
 		const doFit = () => {
 			if (host.clientWidth === 0 || host.clientHeight === 0) return;
 			try {
