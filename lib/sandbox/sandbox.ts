@@ -13,12 +13,10 @@ const MAX_CPUS = 4;
 /** Guest memory: room for Node, Python and a package install. */
 const MEMORY_MIB = 1536;
 /**
- * Where general guest TCP goes. This demo has no Wisp proxy deployed, so only
- * the package mirrors (routed below to our own HTTP proxy) are reachable. The
- * URL refuses at once, so unsupported connections fail fast instead of
- * waiting out a handshake timeout.
+ * The Wisp relay (deployed on Railway). It carries the guest's TCP to the
+ * internet; the package mirrors below are routed to this app's own proxy.
  */
-const WISP_URL = "ws://127.0.0.1:1/wisp";
+const WISP_URL = "wss://modools-wisp-production.up.railway.app/";
 
 /**
  * A Linux VM in the browser, booted from the Alpine image over the unkernel
