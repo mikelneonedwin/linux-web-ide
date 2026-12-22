@@ -3,6 +3,7 @@
 import { useEffect, useRef } from "react";
 import { Terminal } from "@xterm/xterm";
 import { FitAddon } from "@xterm/addon-fit";
+import { WebglAddon } from "@xterm/addon-webgl";
 import "@xterm/xterm/css/xterm.css";
 import type { Sandbox } from "@/lib/sandbox/sandbox";
 
@@ -49,6 +50,20 @@ export function TerminalPane({ sandbox }: { sandbox: Sandbox }) {
 		const fit = new FitAddon();
 		term.loadAddon(fit);
 		term.open(host);
+
+		// WebGL renderer for throughput on heavy output; the DOM renderer stays
+		// when WebGL is unavailable (or is lost later).
+		let webgl: WebglAddon | null = null;
+		try {
+			webgl = new WebglAddon();
+			webgl.onContextLoss(() => {
+				webgl?.dispose();
+				webgl = null;
+			});
+			term.loadAddon(webgl);
+		} catch {
+			webgl = null;
+		}
 
 		// Copy/paste shortcuts belong to the page, not the browser or the shell:
 		// Ctrl+Shift+C / Ctrl+Insert copy the selection, Ctrl+Shift+V / Shift+Insert paste.
@@ -110,6 +125,7 @@ export function TerminalPane({ sandbox }: { sandbox: Sandbox }) {
 			observer.disconnect();
 			data.dispose();
 			unsubscribe();
+			webgl?.dispose();
 			term.dispose();
 		};
 	}, [sandbox]);

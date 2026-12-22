@@ -1,5 +1,5 @@
 import { checkSupport, createKernel, type KernelHandle, type Pty } from "unkernel/web";
-import { MIRROR_HOST } from "./mirror";
+import { ALPINE_MIRROR, MIRROR_HOSTS, NPM_REGISTRY } from "./mirror";
 
 export type SandboxState = "booting" | "ready" | "exited" | "error";
 
@@ -8,11 +8,17 @@ export const WORKSPACE_DIR = "/home/user/work";
 
 const KERNEL_URL = "/sandbox/unkernel.wasm";
 const DISTRO_URL = "/sandbox/alpine.erofs";
+/** More CPUs only add boot time and memory once there is enough parallelism. */
+const MAX_CPUS = 4;
+/** Guest memory: room for Node, Python and a package install. */
+const MEMORY_MIB = 1536;
 /**
  * Where general guest TCP goes. This demo has no Wisp proxy deployed, so only
- * the Alpine mirror (routed below to our own HTTP proxy) is reachable.
+ * the package mirrors (routed below to our own HTTP proxy) are reachable. The
+ * URL refuses at once, so unsupported connections fail fast instead of
+ * waiting out a handshake timeout.
  */
-const WISP_URL = "wss://wisp.invalid/wisp";
+const WISP_URL = "ws://127.0.0.1:1/wisp";
 
 /**
  * A Linux VM in the browser, booted from the Alpine image over the unkernel
@@ -42,11 +48,14 @@ export class Sandbox {
 		}
 
 		const origin = window.location.origin;
+		// Several CPUs where the page is cross-origin isolated (see next.config.ts).
+		const threads = navigator.hardwareConcurrency || 2;
 		const vm = await createKernel({
 			kernel: KERNEL_URL,
 			distro: DISTRO_URL,
-			memoryMiB: 1024,
+			memoryMiB: MEMORY_MIB,
 			worker: true,
+			cpus: Math.max(1, Math.min(MAX_CPUS, Math.floor(threads / 2))),
 			// Persistent disk: installed packages and the workspace survive a reload.
 			disks: [{ kind: "data", template: "bundled", backend: "opfs" }],
 			net: {
@@ -54,9 +63,11 @@ export class Sandbox {
 				backend: {
 					kind: "wisp",
 					servers: WISP_URL,
-					// Plain HTTP to the Alpine mirror is answered by our own proxy route,
-					// so package installs need no external Wisp server.
-					routes: { [MIRROR_HOST]: `${origin}/api/sandbox/mirror` },
+					// Plain HTTP to a package mirror is answered by our own proxy route,
+					// so installs need no external Wisp server.
+					routes: Object.fromEntries(
+						MIRROR_HOSTS.map((host) => [host, `${origin}/api/sandbox/mirror/${host}`]),
+					),
 				},
 			},
 		});
@@ -68,16 +79,29 @@ export class Sandbox {
 		return sandbox;
 	}
 
-	/** Boot-time guest setup: the workspace and the package repositories. */
+	/** Boot-time guest setup: the workspace, the package repositories and npm. */
 	async #prepare(): Promise<void> {
 		const setup = [
 			`mkdir -p ${WORKSPACE_DIR}`,
 			`chown 1000:1000 ${WORKSPACE_DIR} 2>/dev/null || true`,
 			'ver=$(cut -d. -f1,2 /etc/alpine-release 2>/dev/null || echo 3.24)',
 			"{",
-			`  echo "http://${MIRROR_HOST}/alpine/v$ver/main"`,
-			`  echo "http://${MIRROR_HOST}/alpine/v$ver/community"`,
+			`  echo "http://${ALPINE_MIRROR}/alpine/v$ver/main"`,
+			`  echo "http://${ALPINE_MIRROR}/alpine/v$ver/community"`,
 			"} > /etc/apk/repositories",
+			// npm goes to the registry over plain HTTP too (the route proxies it),
+			// and global installs land in a user-owned prefix on PATH.
+			"cat > /home/user/.npmrc <<'NPMRC'",
+			`registry=http://${NPM_REGISTRY}/`,
+			"replace-registry-host=always",
+			"prefix=/home/user/.npm-global",
+			"audit=false",
+			"fund=false",
+			"update-notifier=false",
+			"NPMRC",
+			"chown 1000:1000 /home/user/.npmrc",
+			"mkdir -p /home/user/.npm-global/bin && chown -R 1000:1000 /home/user/.npm-global",
+			"echo 'export PATH=\"$HOME/.npm-global/bin:$PATH\"' > /etc/profile.d/npm-global.sh",
 		].join("\n");
 		const res = await this.#vm.exec("sh", ["-c", setup], { user: "root" });
 		if (res.exitCode !== 0) {
@@ -152,6 +176,16 @@ export class Sandbox {
 		if (res.exitCode !== 0) {
 			throw new Error(res.stderr || `could not write ${path}`);
 		}
+	}
+
+	/** Kernel counters: memory, disks, network and the JIT. */
+	stats() {
+		return this.#vm.stats();
+	}
+
+	/** Deletes a file in the guest (a no-op if it is not there). */
+	async removeFile(path: string): Promise<void> {
+		await this.#vm.exec("rm", ["-f", "--", path]);
 	}
 
 	/** Whether every given apk package is installed. */

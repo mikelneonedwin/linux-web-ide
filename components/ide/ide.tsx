@@ -4,6 +4,17 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import { CodeEditor } from "./code-editor";
 import { FileExplorer } from "./file-explorer";
 import { TerminalPane } from "./terminal-pane";
+import { Button } from "@/components/ui/button";
+import {
+	Dialog,
+	DialogClose,
+	DialogContent,
+	DialogDescription,
+	DialogFooter,
+	DialogHeader,
+	DialogTitle,
+} from "@/components/ui/dialog";
+import { Input } from "@/components/ui/input";
 import { useSandbox } from "@/lib/sandbox/use-sandbox";
 import { WORKSPACE_DIR, type SandboxState } from "@/lib/sandbox/sandbox";
 import { DEFAULT_FILES, runnerFor, type WorkspaceFile } from "@/lib/sandbox/workspace-files";
@@ -14,6 +25,9 @@ const STORAGE_KEY = "linux-web-ide:files";
 const REQUIRED_TOOLS = ["nodejs", "python3"];
 
 type ToolsState = "unknown" | "missing" | "installing" | "installed";
+
+/** The new-file dialog: closed, or open with its draft and validation error. */
+type NewFileState = { open: false } | { open: true; name: string; error: string | null };
 
 const STATUS: Record<SandboxState, { label: string; className: string }> = {
 	booting: { label: "booting", className: "bg-amber-400/15 text-amber-300" },
@@ -45,6 +59,8 @@ export function Ide() {
 	const [activeName, setActiveName] = useState(DEFAULT_FILES[0]!.name);
 	const [tools, setTools] = useState<ToolsState>("unknown");
 	const [hydrated, setHydrated] = useState(false);
+	const [newFile, setNewFile] = useState<NewFileState>({ open: false });
+	const [deleteTarget, setDeleteTarget] = useState<string | null>(null);
 
 	const active = files.find((file) => file.name === activeName) ?? files[0]!;
 
@@ -162,24 +178,43 @@ export function Ide() {
 	}, [sandbox, installTools]);
 
 	const createFile = useCallback(() => {
-		const name = window.prompt("File name (for example app.js, script.py)");
-		if (!name) return;
-		setFiles((prev) =>
-			prev.some((file) => file.name === name) ? prev : [...prev, { name, content: "" }],
-		);
-		setActiveName(name);
+		setNewFile({ open: true, name: "", error: null });
 	}, []);
 
-	const deleteFile = useCallback(
-		(name: string) => {
-			if (!window.confirm(`Delete ${name}?`)) return;
-			const remaining = files.filter((file) => file.name !== name);
-			const result = remaining.length > 0 ? remaining : DEFAULT_FILES;
-			setFiles(result);
-			if (name === activeName) setActiveName(result[0]!.name);
-		},
-		[files, activeName],
-	);
+	const submitNewFile = useCallback(() => {
+		if (!newFile.open) return;
+		const name = newFile.name.trim();
+		if (!name) {
+			setNewFile({ open: true, name: newFile.name, error: "Give the file a name." });
+			return;
+		}
+		if (name === "." || name === ".." || /[\\/]/.test(name)) {
+			setNewFile({ open: true, name: newFile.name, error: "A file name cannot be a path." });
+			return;
+		}
+		if (files.some((file) => file.name === name)) {
+			setNewFile({ open: true, name: newFile.name, error: "A file with that name already exists." });
+			return;
+		}
+		setFiles((prev) => [...prev, { name, content: "" }]);
+		setActiveName(name);
+		setNewFile({ open: false });
+	}, [newFile, files]);
+
+	const confirmDelete = useCallback(async () => {
+		const name = deleteTarget;
+		if (!name) return;
+		setDeleteTarget(null);
+		const remaining = files.filter((file) => file.name !== name);
+		const result = remaining.length > 0 ? remaining : DEFAULT_FILES;
+		setFiles(result);
+		if (name === activeName) setActiveName(result[0]!.name);
+		try {
+			await sandbox?.removeFile(`${WORKSPACE_DIR}/${name}`);
+		} catch (cause) {
+			sandbox?.print(`\r\n[ide] could not delete ${name} from ~/work: ${String(cause)}\r\n`);
+		}
+	}, [deleteTarget, files, activeName, sandbox]);
 
 	return (
 		<div className="flex h-dvh flex-col bg-ide-bg text-zinc-300">
@@ -233,7 +268,7 @@ export function Ide() {
 					activeName={active.name}
 					onSelect={setActiveName}
 					onCreate={createFile}
-					onDelete={deleteFile}
+					onDelete={setDeleteTarget}
 				/>
 
 				<div className="flex min-w-0 flex-1 flex-col">
@@ -276,6 +311,74 @@ export function Ide() {
 					</div>
 				</div>
 			</div>
+
+			<Dialog
+				open={newFile.open}
+				onOpenChange={(open) => {
+					setNewFile(open ? { open: true, name: "", error: null } : { open: false });
+				}}
+			>
+				<DialogContent>
+					<DialogHeader>
+						<DialogTitle>New file</DialogTitle>
+						<DialogDescription>It is added to the editor, and written to ~/work when you save or run it.</DialogDescription>
+					</DialogHeader>
+					<form
+						className="mt-4 space-y-3"
+						onSubmit={(event) => {
+							event.preventDefault();
+							submitNewFile();
+						}}
+					>
+						<Input
+							autoFocus
+							placeholder="app.js, script.py, notes.md"
+							value={newFile.open ? newFile.name : ""}
+							aria-invalid={newFile.open && newFile.error !== null}
+							aria-describedby={newFile.open && newFile.error ? "new-file-error" : undefined}
+							onChange={(event) => {
+								const name = event.target.value;
+								setNewFile((prev) => (prev.open ? { ...prev, name, error: null } : prev));
+							}}
+						/>
+						{newFile.open && newFile.error && (
+							<p id="new-file-error" className="text-xs text-red-400">
+								{newFile.error}
+							</p>
+						)}
+						<DialogFooter>
+							<DialogClose asChild>
+								<Button variant="outline">Cancel</Button>
+							</DialogClose>
+							<Button type="submit">Create file</Button>
+						</DialogFooter>
+					</form>
+				</DialogContent>
+			</Dialog>
+
+			<Dialog
+				open={deleteTarget !== null}
+				onOpenChange={(open) => {
+					if (!open) setDeleteTarget(null);
+				}}
+			>
+				<DialogContent>
+					<DialogHeader>
+						<DialogTitle>Delete {deleteTarget}?</DialogTitle>
+						<DialogDescription>
+							It is removed from the file list and from ~/work on the guest disk.
+						</DialogDescription>
+					</DialogHeader>
+					<DialogFooter className="mt-5">
+						<DialogClose asChild>
+							<Button variant="outline">Cancel</Button>
+						</DialogClose>
+						<Button variant="destructive" onClick={() => void confirmDelete()}>
+							Delete
+						</Button>
+					</DialogFooter>
+				</DialogContent>
+			</Dialog>
 		</div>
 	);
 }
