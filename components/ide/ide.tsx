@@ -1,0 +1,267 @@
+"use client";
+
+import { useCallback, useEffect, useRef, useState } from "react";
+import { CodeEditor } from "./code-editor";
+import { FileExplorer } from "./file-explorer";
+import { TerminalPane } from "./terminal-pane";
+import { useSandbox } from "@/lib/sandbox/use-sandbox";
+import { WORKSPACE_DIR, type SandboxState } from "@/lib/sandbox/sandbox";
+import { DEFAULT_FILES, runnerFor, type WorkspaceFile } from "@/lib/sandbox/workspace-files";
+
+const STORAGE_KEY = "linux-web-ide:files";
+
+type ToolsState = "unknown" | "missing" | "installing" | "installed";
+
+const STATUS: Record<SandboxState, { label: string; className: string }> = {
+	booting: { label: "booting", className: "bg-amber-400/15 text-amber-300" },
+	ready: { label: "vm running", className: "bg-emerald-400/15 text-emerald-300" },
+	exited: { label: "vm exited", className: "bg-zinc-400/15 text-zinc-300" },
+	error: { label: "vm failed", className: "bg-red-400/15 text-red-300" },
+};
+
+function StatusPill({ state }: { state: SandboxState }) {
+	const status = STATUS[state];
+	return (
+		<span className={`rounded-full px-2.5 py-0.5 text-[11px] font-medium ${status.className}`}>
+			{status.label}
+		</span>
+	);
+}
+
+const isWorkspaceFile = (value: unknown): value is WorkspaceFile =>
+	typeof value === "object" &&
+	value !== null &&
+	"name" in value &&
+	typeof value.name === "string" &&
+	"content" in value &&
+	typeof value.content === "string";
+
+export function Ide() {
+	const { sandbox, state, error } = useSandbox();
+	const [files, setFiles] = useState<WorkspaceFile[]>(DEFAULT_FILES);
+	const [activeName, setActiveName] = useState(DEFAULT_FILES[0]!.name);
+	const [tools, setTools] = useState<ToolsState>("unknown");
+	const [hydrated, setHydrated] = useState(false);
+
+	const active = files.find((file) => file.name === activeName) ?? files[0]!;
+
+	useEffect(() => {
+		try {
+			const raw = localStorage.getItem(STORAGE_KEY);
+			if (raw) {
+				const parsed: unknown = JSON.parse(raw);
+				const restored = Array.isArray(parsed) ? parsed.filter(isWorkspaceFile) : [];
+				if (restored.length > 0) {
+					setFiles(restored);
+					setActiveName(restored[0]!.name);
+				}
+			}
+		} catch {
+			// ignore a corrupt draft
+		}
+		setHydrated(true);
+	}, []);
+
+	useEffect(() => {
+		if (!hydrated) return;
+		localStorage.setItem(STORAGE_KEY, JSON.stringify(files));
+	}, [files, hydrated]);
+
+	// Keep the latest files readable from effects without re-running them.
+	const filesRef = useRef(files);
+	useEffect(() => {
+		filesRef.current = files;
+	}, [files]);
+
+	const syncedRef = useRef(false);
+	useEffect(() => {
+		if (!sandbox || syncedRef.current) return;
+		syncedRef.current = true;
+		void (async () => {
+			for (const file of filesRef.current) {
+				await sandbox.writeFile(`${WORKSPACE_DIR}/${file.name}`, file.content);
+			}
+			sandbox.print(`[ide] synced ${filesRef.current.length} file(s) to ~/work\r\n`);
+		})();
+	}, [sandbox]);
+
+	useEffect(() => {
+		if (!sandbox) return;
+		let cancelled = false;
+		void sandbox.hasPackages(["nodejs", "python3"]).then((has) => {
+			if (!cancelled) setTools(has ? "installed" : "missing");
+		});
+		return () => {
+			cancelled = true;
+		};
+	}, [sandbox]);
+
+	const updateContent = useCallback(
+		(content: string) => {
+			setFiles((prev) =>
+				prev.map((file) => (file.name === active.name ? { ...file, content } : file)),
+			);
+		},
+		[active.name],
+	);
+
+	const runActive = useCallback(async () => {
+		if (!sandbox) return;
+		const path = `${WORKSPACE_DIR}/${active.name}`;
+		try {
+			await sandbox.writeFile(path, active.content);
+		} catch (cause) {
+			sandbox.print(`\r\n[ide] could not write ${path}: ${String(cause)}\r\n`);
+			return;
+		}
+		await sandbox.run(`cd ${WORKSPACE_DIR} && ${runnerFor(path)}`);
+	}, [sandbox, active]);
+
+	const saveActive = useCallback(async () => {
+		if (!sandbox) return;
+		await sandbox.writeFile(`${WORKSPACE_DIR}/${active.name}`, active.content);
+		sandbox.print(`[ide] saved ${active.name}\r\n`);
+	}, [sandbox, active]);
+
+	useEffect(() => {
+		const onKeyDown = (event: KeyboardEvent) => {
+			if ((event.metaKey || event.ctrlKey) && event.key.toLowerCase() === "s") {
+				event.preventDefault();
+				void saveActive();
+			}
+		};
+		window.addEventListener("keydown", onKeyDown);
+		return () => window.removeEventListener("keydown", onKeyDown);
+	}, [saveActive]);
+
+	const installTools = useCallback(async () => {
+		if (!sandbox) return;
+		setTools("installing");
+		// `hash -r` drops the shell's cached path to unkernel's node download shim.
+		await sandbox.run("sudo apk add --no-cache nodejs npm python3 git; hash -r");
+		const ok = await sandbox.waitForPackages(["nodejs", "python3"]);
+		setTools(ok ? "installed" : "missing");
+	}, [sandbox]);
+
+	const createFile = useCallback(() => {
+		const name = window.prompt("File name (for example app.js, script.py)");
+		if (!name) return;
+		setFiles((prev) =>
+			prev.some((file) => file.name === name) ? prev : [...prev, { name, content: "" }],
+		);
+		setActiveName(name);
+	}, []);
+
+	const deleteFile = useCallback(
+		(name: string) => {
+			if (!window.confirm(`Delete ${name}?`)) return;
+			const remaining = files.filter((file) => file.name !== name);
+			const result = remaining.length > 0 ? remaining : DEFAULT_FILES;
+			setFiles(result);
+			if (name === activeName) setActiveName(result[0]!.name);
+		},
+		[files, activeName],
+	);
+
+	return (
+		<div className="flex h-dvh flex-col bg-ide-bg text-zinc-300">
+			<header className="flex h-11 shrink-0 items-center gap-3 border-b border-white/10 px-3">
+				<div className="flex items-center gap-2 font-semibold tracking-tight text-zinc-100">
+					<span className="inline-block size-2 rounded-full bg-emerald-400" />
+					linux-web-ide
+				</div>
+				<span className="hidden text-xs text-zinc-500 sm:inline">
+					Linux on WebAssembly, in a tab
+				</span>
+				<div className="ml-auto flex items-center gap-2">
+					<StatusPill state={state} />
+					<button
+						type="button"
+						onClick={() => void installTools()}
+						disabled={!sandbox || tools === "installing" || tools === "installed"}
+						className="rounded-md border border-white/10 px-2.5 py-1 text-xs text-zinc-300 hover:bg-white/10 disabled:cursor-not-allowed disabled:opacity-40"
+					>
+						{tools === "installing"
+							? "Installing..."
+							: tools === "installed"
+								? "Tools installed"
+								: "Install tools"}
+					</button>
+					<button
+						type="button"
+						onClick={() => void runActive()}
+						disabled={!sandbox}
+						className="rounded-md bg-emerald-500/90 px-3 py-1 text-xs font-medium text-emerald-950 hover:bg-emerald-400 disabled:cursor-not-allowed disabled:opacity-40"
+					>
+						Run
+					</button>
+					<button
+						type="button"
+						onClick={() => void saveActive()}
+						disabled={!sandbox}
+						title="Write the open file to ~/work (Ctrl/Cmd+S)"
+						className="rounded-md border border-white/10 px-2.5 py-1 text-xs text-zinc-300 hover:bg-white/10 disabled:cursor-not-allowed disabled:opacity-40"
+					>
+						Save
+					</button>
+				</div>
+			</header>
+
+			{state === "error" && (
+				<div className="border-b border-red-400/20 bg-red-400/10 px-3 py-2 text-xs text-red-300">
+					{error?.message ?? "the VM failed to boot"}
+				</div>
+			)}
+
+			<div className="flex min-h-0 flex-1">
+				<FileExplorer
+					files={files}
+					activeName={active.name}
+					onSelect={setActiveName}
+					onCreate={createFile}
+					onDelete={deleteFile}
+				/>
+
+				<div className="flex min-w-0 flex-1 flex-col">
+					{tools === "missing" && (
+						<div className="flex items-center gap-2 border-b border-amber-400/20 bg-amber-400/10 px-3 py-1.5 text-xs text-amber-200">
+							Node and Python are not installed in this VM yet.
+							<button
+								type="button"
+								onClick={() => void installTools()}
+								className="rounded border border-amber-300/30 px-2 py-0.5 hover:bg-amber-300/10"
+							>
+								Install them
+							</button>
+							<span className="text-amber-200/60">
+								or run <code>apk add nodejs python3</code> in the terminal
+							</span>
+						</div>
+					)}
+
+					<div className="min-h-0 flex-1">
+						<CodeEditor file={active} onChange={updateContent} />
+					</div>
+
+					<div className="flex h-[38%] min-h-36 shrink-0 flex-col border-t border-white/10">
+						<div className="flex h-8 shrink-0 items-center gap-2 px-3 text-[11px] font-medium uppercase tracking-wider text-zinc-500">
+							Terminal
+							<span className="font-normal normal-case tracking-normal text-zinc-600">
+								{sandbox ? "interactive shell, try uname -a" : "starting the machine..."}
+							</span>
+						</div>
+						<div className="min-h-0 flex-1">
+							{sandbox ? (
+								<TerminalPane sandbox={sandbox} />
+							) : (
+								<div className="px-3 py-2 text-xs text-zinc-600">
+									{state === "error" ? "The VM could not start." : "Booting Linux..."}
+								</div>
+							)}
+						</div>
+					</div>
+				</div>
+			</div>
+		</div>
+	);
+}
