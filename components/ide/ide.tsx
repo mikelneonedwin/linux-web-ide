@@ -17,14 +17,32 @@ import {
 import { Input } from "@/components/ui/input";
 import { useSandbox } from "@/lib/sandbox/use-sandbox";
 import { WORKSPACE_DIR, type SandboxState } from "@/lib/sandbox/sandbox";
-import { DEFAULT_FILES, runnerFor, type WorkspaceFile } from "@/lib/sandbox/workspace-files";
+import { DEFAULT_FILES, runnerFor, runtimeFor, type WorkspaceFile } from "@/lib/sandbox/workspace-files";
 
 const STORAGE_KEY = "linux-web-ide:files";
 
-/** Packages the IDE needs in the guest: Node (JS/TS) and Python. */
-const REQUIRED_TOOLS = ["nodejs", "python3"];
+/**
+ * The toolchain, in the groups a user picks from. Nothing is installed at
+ * boot: the VM comes up fast, and each group is one apk call when needed.
+ */
+const TOOL_GROUPS = [
+	{ id: "node", label: "Node + npm", packages: ["nodejs", "npm"] },
+	{ id: "python", label: "Python + pip", packages: ["python3", "py3-pip"] },
+	{ id: "uv", label: "uv", packages: ["uv"] },
+] as const;
 
-type ToolsState = "unknown" | "missing" | "installing" | "installed";
+type GroupId = (typeof TOOL_GROUPS)[number]["id"];
+type GroupState = "unknown" | "missing" | "installing" | "installed";
+type ToolStates = Record<GroupId, GroupState>;
+
+const INITIAL_TOOLS: ToolStates = { node: "unknown", python: "unknown", uv: "unknown" };
+
+const DOT: Record<GroupState, string> = {
+	installed: "bg-emerald-400",
+	installing: "animate-pulse bg-amber-400",
+	missing: "bg-zinc-600",
+	unknown: "bg-zinc-600",
+};
 
 /** The new-file dialog: closed, or open with its draft and validation error. */
 type NewFileState = { open: false } | { open: true; name: string; error: string | null };
@@ -45,6 +63,32 @@ function StatusPill({ state }: { state: SandboxState }) {
 	);
 }
 
+function ToolChip({
+	label,
+	state,
+	title,
+	onInstall,
+}: {
+	label: string;
+	state: GroupState;
+	title: string;
+	onInstall: () => void;
+}) {
+	return (
+		<button
+			type="button"
+			onClick={onInstall}
+			disabled={state === "installing" || state === "installed"}
+			title={title}
+			className="flex items-center gap-1.5 rounded-full border border-white/10 px-2.5 py-0.5 text-[11px] text-zinc-400 hover:bg-white/5 hover:text-zinc-200 disabled:cursor-default disabled:hover:bg-transparent"
+		>
+			<span className={`size-1.5 rounded-full ${DOT[state]}`} />
+			{label}
+			{state === "installing" && <span className="text-amber-300">installing</span>}
+		</button>
+	);
+}
+
 const isWorkspaceFile = (value: unknown): value is WorkspaceFile =>
 	typeof value === "object" &&
 	value !== null &&
@@ -57,7 +101,7 @@ export function Ide() {
 	const { sandbox, state, error } = useSandbox();
 	const [files, setFiles] = useState<WorkspaceFile[]>(DEFAULT_FILES);
 	const [activeName, setActiveName] = useState(DEFAULT_FILES[0]!.name);
-	const [tools, setTools] = useState<ToolsState>("unknown");
+	const [tools, setTools] = useState<ToolStates>(INITIAL_TOOLS);
 	const [hydrated, setHydrated] = useState(false);
 	const [newFile, setNewFile] = useState<NewFileState>({ open: false });
 	const [deleteTarget, setDeleteTarget] = useState<string | null>(null);
@@ -104,6 +148,53 @@ export function Ide() {
 		})();
 	}, [sandbox]);
 
+	// What each tool group has, without installing anything.
+	useEffect(() => {
+		if (!sandbox) return;
+		let cancelled = false;
+		void (async () => {
+			for (const group of TOOL_GROUPS) {
+				const installed = await sandbox.hasPackages([...group.packages]);
+				if (cancelled) return;
+				setTools((prev) =>
+					prev[group.id] === "installing"
+						? prev
+						: { ...prev, [group.id]: installed ? "installed" : "missing" },
+				);
+			}
+		})();
+		return () => {
+			cancelled = true;
+		};
+	}, [sandbox]);
+
+	/** Installs a group; resolves to whether it is there afterwards. */
+	const installGroup = useCallback(
+		async (id: GroupId): Promise<boolean> => {
+			if (!sandbox) return false;
+			const group = TOOL_GROUPS.find((candidate) => candidate.id === id);
+			if (!group) return false;
+			setTools((prev) => ({ ...prev, [id]: "installing" }));
+			sandbox.print(`\r\n[ide] installing ${group.label} in the VM...\r\n`);
+			try {
+				// `hash -r` drops the shell's cached path to unkernel's node download shim.
+				await sandbox.run(`sudo apk add --no-cache ${group.packages.join(" ")}; hash -r`);
+				const ok = await sandbox.waitForPackages([...group.packages], 3 * 60_000);
+				setTools((prev) => ({ ...prev, [id]: ok ? "installed" : "missing" }));
+				if (ok && id === "python") {
+					sandbox.print("[ide] venv is part of Python: try python3 -m venv .venv\r\n");
+				}
+				if (!ok) sandbox.print(`[ide] ${group.label} could not be installed\r\n`);
+				return ok;
+			} catch (cause) {
+				setTools((prev) => ({ ...prev, [id]: "missing" }));
+				sandbox.print(`[ide] ${group.label} failed: ${String(cause)}\r\n`);
+				return false;
+			}
+		},
+		[sandbox],
+	);
+
 	const updateContent = useCallback(
 		(content: string) => {
 			setFiles((prev) =>
@@ -115,10 +206,9 @@ export function Ide() {
 
 	const runActive = useCallback(async () => {
 		if (!sandbox) return;
-		if (tools === "installing") {
-			sandbox.print(
-				"\r\n[ide] the VM is still installing tools; this command runs when it is done\r\n",
-			);
+		const needed = runtimeFor(active.name);
+		if (needed && tools[needed] !== "installed" && !(await installGroup(needed))) {
+			return; // the terminal says why
 		}
 		const path = `${WORKSPACE_DIR}/${active.name}`;
 		try {
@@ -128,7 +218,7 @@ export function Ide() {
 			return;
 		}
 		await sandbox.run(`cd ${WORKSPACE_DIR} && ${runnerFor(path)}`);
-	}, [sandbox, active, tools]);
+	}, [sandbox, active, tools, installGroup]);
 
 	const saveActive = useCallback(async () => {
 		if (!sandbox) return;
@@ -146,36 +236,6 @@ export function Ide() {
 		window.addEventListener("keydown", onKeyDown);
 		return () => window.removeEventListener("keydown", onKeyDown);
 	}, [saveActive]);
-
-	const installTools = useCallback(async () => {
-		if (!sandbox) return;
-		setTools("installing");
-		sandbox.print("\r\n[ide] installing Node, Python and git in the VM (first boot only)...\r\n");
-		// `hash -r` drops the shell's cached path to unkernel's node download shim.
-		await sandbox.run("sudo apk add --no-cache nodejs npm python3 git; hash -r");
-		const ok = await sandbox.waitForPackages(REQUIRED_TOOLS);
-		if (ok) sandbox.print("[ide] Node and Python are ready\r\n");
-		setTools(ok ? "installed" : "missing");
-	}, [sandbox]);
-
-	// First boot: bring the tools in by itself, once the VM is ready.
-	const attemptedInstall = useRef(false);
-	useEffect(() => {
-		if (!sandbox) return;
-		let cancelled = false;
-		void (async () => {
-			if (await sandbox.hasPackages(REQUIRED_TOOLS)) {
-				if (!cancelled) setTools("installed");
-				return;
-			}
-			if (cancelled || attemptedInstall.current) return;
-			attemptedInstall.current = true;
-			await installTools();
-		})();
-		return () => {
-			cancelled = true;
-		};
-	}, [sandbox, installTools]);
 
 	const createFile = useCallback(() => {
 		setNewFile({ open: true, name: "", error: null });
@@ -230,14 +290,6 @@ export function Ide() {
 					<StatusPill state={state} />
 					<button
 						type="button"
-						onClick={() => void installTools()}
-						disabled={!sandbox || tools === "installing" || tools === "installed"}
-						className="rounded-md border border-white/10 px-2.5 py-1 text-xs text-zinc-300 hover:bg-white/10 disabled:cursor-not-allowed disabled:opacity-40"
-					>
-						{tools === "installing" ? "Preparing..." : tools === "installed" ? "Tools ready" : "Install tools"}
-					</button>
-					<button
-						type="button"
 						onClick={() => void runActive()}
 						disabled={!sandbox}
 						className="rounded-md bg-emerald-500/90 px-3 py-1 text-xs font-medium text-emerald-950 hover:bg-emerald-400 disabled:cursor-not-allowed disabled:opacity-40"
@@ -256,6 +308,33 @@ export function Ide() {
 				</div>
 			</header>
 
+			<div className="flex h-9 shrink-0 items-center gap-2 overflow-x-auto border-b border-white/10 px-3">
+				<span className="text-[11px] uppercase tracking-wider text-zinc-600">Toolchain</span>
+				{TOOL_GROUPS.map((group) => (
+					<ToolChip
+						key={group.id}
+						label={group.label}
+						state={tools[group.id]}
+						title={
+							tools[group.id] === "installed"
+								? `${group.label} is installed`
+								: `Install ${group.label}`
+						}
+						onInstall={() => void installGroup(group.id)}
+					/>
+				))}
+				{/* venv ships with Python, so it shares its state and its install. */}
+				<ToolChip
+					label="venv"
+					state={tools.python}
+					title="venv ships with Python (python3 -m venv .venv)"
+					onInstall={() => void installGroup("python")}
+				/>
+				<span className="hidden text-[11px] text-zinc-600 md:inline">
+					installed once, kept on the VM disk
+				</span>
+			</div>
+
 			{state === "error" && (
 				<div className="border-b border-red-400/20 bg-red-400/10 px-3 py-2 text-xs text-red-300">
 					{error?.message ?? "the VM failed to boot"}
@@ -272,22 +351,6 @@ export function Ide() {
 				/>
 
 				<div className="flex min-w-0 flex-1 flex-col">
-					{tools === "missing" && (
-						<div className="flex items-center gap-2 border-b border-amber-400/20 bg-amber-400/10 px-3 py-1.5 text-xs text-amber-200">
-							Node and Python could not be installed in this VM.
-							<button
-								type="button"
-								onClick={() => void installTools()}
-								className="rounded border border-amber-300/30 px-2 py-0.5 hover:bg-amber-300/10"
-							>
-								Try again
-							</button>
-							<span className="text-amber-200/60">
-								or run <code>apk add nodejs python3</code> in the terminal
-							</span>
-						</div>
-					)}
-
 					<div className="min-h-0 flex-1">
 						<CodeEditor file={active} onChange={updateContent} />
 					</div>

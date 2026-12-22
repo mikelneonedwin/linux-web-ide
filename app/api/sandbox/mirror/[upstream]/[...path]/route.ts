@@ -36,11 +36,29 @@ export async function GET(
 		if (value) headers.set(name, value);
 	}
 
-	const response = await fetch(target, { headers, cache: "no-store" });
+	const response = await fetchWithRetry(target, headers);
 	const out = new Headers();
 	for (const name of FORWARD_RESPONSE) {
 		const value = response.headers.get(name);
 		if (value) out.set(name, value);
 	}
 	return new Response(response.body, { status: response.status, headers: out });
+}
+
+/** The mirror drops connections now and then; a retry beats an apk 500. */
+const FETCH_ATTEMPTS = 3;
+
+async function fetchWithRetry(target: string, headers: Headers): Promise<Response> {
+	let lastError: unknown = new Error("fetch failed");
+	for (let attempt = 0; attempt < FETCH_ATTEMPTS; attempt++) {
+		try {
+			return await fetch(target, { headers, cache: "no-store" });
+		} catch (error) {
+			lastError = error;
+			if (attempt < FETCH_ATTEMPTS - 1) {
+				await new Promise((resolve) => setTimeout(resolve, 300 * (attempt + 1)));
+			}
+		}
+	}
+	throw lastError;
 }

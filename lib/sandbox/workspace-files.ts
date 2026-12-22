@@ -45,6 +45,16 @@ export function runnerFor(path: string): string {
 	return typeFor(path).run(quoted);
 }
 
+/** The tool group a file needs to run, when it needs one. */
+export function runtimeFor(name: string): "node" | "python" | null {
+	const ext = name.split(".").pop()?.toLowerCase();
+	if (ext === "py") return "python";
+	if (ext === "js" || ext === "mjs" || ext === "cjs" || ext === "ts" || ext === "mts") {
+		return "node";
+	}
+	return null;
+}
+
 export const DEFAULT_FILES: WorkspaceFile[] = [
 	{
 		name: "main.js",
